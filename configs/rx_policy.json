@@ -41,5 +41,14 @@
     "boost_canonical": 2.0,
     "boost_alias": 1.15,
     "boost_dosage": 1.5
+  },
+  "review_release": {
+    "enabled": true,
+    "default_scope_layer": "TERM_EXACT",
+    "allow_generic_group_scope": true,
+    "generic_scope_allowed_risk_classes": ["OTC_A", "OTC_B"],
+    "credential_ttl_hours": 0,
+    "record_usage_receipts": true,
+    "auto_create_tickets_on_defer": true
   }
 }

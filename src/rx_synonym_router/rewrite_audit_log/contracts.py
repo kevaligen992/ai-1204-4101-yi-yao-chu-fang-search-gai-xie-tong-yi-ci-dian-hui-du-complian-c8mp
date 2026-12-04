@@ -112,6 +112,7 @@ class RollbackReconciliation:
     inspected_receipts: int
     decision_deltas: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     cache_entries_invalidated: int = 0
+    review_credentials_invalidated: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +125,7 @@ class RollbackReconciliation:
             "delta_count": len(self.decision_deltas),
             "decision_deltas": list(self.decision_deltas),
             "cache_entries_invalidated": self.cache_entries_invalidated,
+            "review_credentials_invalidated": self.review_credentials_invalidated,
         }
 
 
@@ -139,6 +141,7 @@ class PipelineOutcome:
     expansion: dict[str, Any]
     lexicon: dict[str, Any]
     highlights: tuple[dict[str, Any], ...]
+    review_release: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,4 +153,5 @@ class PipelineOutcome:
             "compliance": dict(self.compliance),
             "query_tree": dict(self.query_tree),
             "highlights": list(self.highlights),
+            "review_release": dict(self.review_release) if self.review_release is not None else None,
         }

@@ -13,6 +13,7 @@
 - **优先级合规拦截与 OOD 拒识（`rx_compliance_gate`）**：按监管动作优先级仲裁麻醉药、精神药、处方药与 OTC 规则，签发合规禁售阻断单；对分布外未知编码执行温度缩放置信度校准并降级复核。
 - **束搜索改写保护与查询树编译（`query_tree_builder`）**：内置重复 n-gram 抑制与展开词数上限，编译输出带版本号与权重提升的 `MUST / SHOULD / FILTER / MUST_NOT` 查询 AST 与 DSL。
 - **可审计回执账本与回滚对账（`rewrite_audit_log`）**：SQLite WAL 持久化每次改写与阻断回执，记录 6 个上游模块血缘、SHA-256 链式防篡改摘要及回滚前后的决策差异报告。
+- **人工复核放行凭据与审计回执（`review_release`，M8）**：OOD 降级词自动开复核单；复核结论由系统按证据与当前管制姿态裁定覆盖层（`TERM_EXACT` 原词精确层 / `ALIAS_SET` 已核实别名集层 / `GENERIC_GROUP` 钉住成员摘要的通用名组层）并输出依据链与中文裁定理由；签发可复用、带 SHA-256 凭据摘要的放行凭据，回灌后续搜索查询树。凭据绑定词典指纹与管制规则摘要，发布/回滚/实时收紧即持久化失效（墓碑不可复活），同一复核单重复提交只生成一张凭据；M8 自有 SHA-256 链式审计回执账本。
 
 ## 目录结构
 
@@ -32,9 +33,11 @@
 │   ├── rx_compliance_gate/         # M5：优先级合规拦截与 OOD 校准
 │   ├── query_tree_builder/         # M6：束搜索改写与查询 AST 编译
 │   ├── rewrite_audit_log/          # M7：哈希链审计账本与回滚对账
+│   ├── review_release/             # M8：复核单、系统裁定覆盖层、可复用放行凭据与 M8 审计链
+│   ├── release_credential.py       # M8 顶层兼容导出（release_credential 词表）
 │   ├── cli.py                      # 命令行入口
 │   └── api.py                      # 纯标准库 HTTP JSON 服务
-├── tests/                          # 7 个模块独立测试 + 端到端集成测试
+├── tests/                          # 8 个模块独立测试 + 端到端集成测试
 ├── Dockerfile
 ├── compose.yaml
 ├── pyproject.toml
@@ -58,8 +61,19 @@ PYTHONPATH=src python3 -m rx_synonym_router.cli demo
 # 脏查询、窗口重叠拒绝、禁售拦截与 OOD 拒识验证
 PYTHONPATH=src python3 -m rx_synonym_router.cli degraded
 
+# M8 复核放行闭环：OOD 入单 → 系统裁定通用名组层 → 凭据回灌 → 变体复用 → 收紧失效 → 回滚不复活
+PYTHONPATH=src python3 -m rx_synonym_router.cli review-demo
+
 # 单条查询改写
 PYTHONPATH=src python3 -m rx_synonym_router.cli rewrite --query "芬必得布洛芬缓释胶囊300mg"
+
+# 人工复核与凭据操作（--db 为全局参数，需放在子命令前）
+PYTHONPATH=src python3 -m rx_synonym_router.cli --db /tmp/rx.db review-ticket --term "清咳灵糖浆"
+PYTHONPATH=src python3 -m rx_synonym_router.cli --db /tmp/rx.db review-decide --ticket-id tkt-xxx \
+  --decision APPROVE_RELEASE --scope GENERIC_GROUP --confirm-generic-group \
+  --canonical "愈创甘油醚" --aliases "咳舒宁,愈甘净" --risk-class OTC_A
+PYTHONPATH=src python3 -m rx_synonym_router.cli --db /tmp/rx.db review-verify --term "咳舒宁"
+PYTHONPATH=src python3 -m rx_synonym_router.cli --db /tmp/rx.db review-audit
 ```
 
 ### 3. 启动 HTTP API 服务
@@ -76,6 +90,15 @@ PYTHONPATH=src python3 -m rx_synonym_router.api --host 127.0.0.1 --port 18201
 - `POST http://127.0.0.1:18201/api/lexicon/publish`
 - `POST http://127.0.0.1:18201/api/lexicon/rollback`
 - `GET http://127.0.0.1:18201/api/audit`
+- `POST http://127.0.0.1:18201/api/review/tickets`（创建复核单）
+- `GET http://127.0.0.1:18201/api/review/tickets`（复核单列表）
+- `POST http://127.0.0.1:18201/api/review/tickets/{ticket_id}/decision`（提交结论，系统裁定覆盖层并签发唯一凭据；重复提交幂等回放）
+- `GET http://127.0.0.1:18201/api/review/credentials` / `GET /api/review/credentials/{credential_id}`
+- `POST http://127.0.0.1:18201/api/review/verify`（按当前生效规则校验词项是否被有效凭据覆盖）
+- `GET http://127.0.0.1:18201/api/review/audit`（M8 链式审计回执与链完整性）
+- `POST http://127.0.0.1:18201/api/review/policy-change`（规则/管制收紧通知，立即清扫失效凭据）
+
+`POST /api/rewrite` 在命中 `DEFER_OOD_REVIEW` 时会自动登记幂等复核单，并在响应的 `review_release` 字段返回复核单与凭据校验结果；若存在有效凭据，改写结果直接以 `ALLOW_OTC / REWRITTEN_OTC` 回灌凭据覆盖的通用名与别名。
 
 ### 4. 容器构建与启动
 

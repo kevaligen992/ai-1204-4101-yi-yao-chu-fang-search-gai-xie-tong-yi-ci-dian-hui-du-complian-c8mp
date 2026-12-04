@@ -20,6 +20,11 @@ from rx_synonym_router.core import (
     RouterError,
     load_rx_policy,
 )
+from rx_synonym_router.review_release.contracts import (
+    ReviewCredentialNotFoundError,
+    ReviewDecisionError,
+    ReviewTicketNotFoundError,
+)
 from rx_synonym_router.rewrite_audit_log.service import RewriteAuditOrchestrator
 
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
@@ -29,6 +34,14 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/lexicon/publish", "summary": "Publish a versioned synonym & compliance dictionary"},
     {"method": "POST", "path": "/api/lexicon/rollback", "summary": "Roll back a channel to a prior dictionary version"},
     {"method": "GET", "path": "/api/audit", "summary": "Query persisted rewrite audit receipts and hash chain status"},
+    {"method": "POST", "path": "/api/review/tickets", "summary": "Create a manual-review ticket for an unconfirmable drug term"},
+    {"method": "GET", "path": "/api/review/tickets", "summary": "List review tickets with optional status/channel filters"},
+    {"method": "POST", "path": "/api/review/tickets/{ticket_id}/decision", "summary": "Submit review decision; system adjudicates scope and mints one credential"},
+    {"method": "GET", "path": "/api/review/credentials", "summary": "List reusable release credentials with status filters"},
+    {"method": "GET", "path": "/api/review/credentials/{credential_id}", "summary": "Fetch a single release credential and its hash"},
+    {"method": "POST", "path": "/api/review/verify", "summary": "Verify whether a term is covered by a valid release credential"},
+    {"method": "GET", "path": "/api/review/audit", "summary": "Query M8 release credential audit chain and verify integrity"},
+    {"method": "POST", "path": "/api/review/policy-change", "summary": "Notify a rule/policy tightening and durably sweep stale credentials"},
 )
 
 
@@ -76,6 +89,10 @@ def dispatch(
         if verb == "GET" and clean_path == "/healthz":
             versions = ctx.orchestrator.lexicon.list_versions()
             chain_ok, total = ctx.orchestrator.verify_audit_chain()
+            review_chain_ok, review_total = ctx.orchestrator.verify_review_audit_chain()
+            active_credentials = len(
+                ctx.orchestrator.list_release_credentials(status="ACTIVE")
+            )
             return HTTPStatus.OK, {
                 "status": "ok",
                 "service": "rx_synonym_router",
@@ -84,6 +101,9 @@ def dispatch(
                 "registered_lexicon_versions": len(versions),
                 "audit_chain_verified": chain_ok,
                 "audit_records": total,
+                "review_release_chain_verified": review_chain_ok,
+                "review_release_audit_records": review_total,
+                "active_release_credentials": active_credentials,
             }
 
         if verb == "GET" and clean_path == "/routes":
@@ -163,11 +183,134 @@ def dispatch(
                 "receipts": [r.to_dict() for r in receipts],
             }
 
+        # ----------------------------------------------------------- M8 review release
+        path_parts = [p for p in clean_path.split("/") if p]
+
+        if verb == "POST" and clean_path == "/api/review/tickets":
+            if "subject_term" not in payload:
+                return _error_response(
+                    HTTPStatus.BAD_REQUEST, "MISSING_FIELD", "Field 'subject_term' is required."
+                )
+            ticket = ctx.orchestrator.create_review_ticket(
+                subject_term=str(payload["subject_term"]),
+                channel=str(payload.get("channel", ctx.policy.get("default_channel", "app_search"))),
+                raw_query=str(payload.get("raw_query", payload.get("query", ""))),
+                request_id=str(payload.get("request_id", "")),
+                user_id=str(payload.get("user_id", "u-review-api")),
+                ticket_id=payload.get("ticket_id"),
+                idempotency_key=payload.get("idempotency_key"),
+                context=payload.get("context") if isinstance(payload.get("context"), dict) else None,
+                basis=payload.get("basis") if isinstance(payload.get("basis"), dict) else None,
+                at=payload.get("at") or payload.get("evaluated_at"),
+            )
+            return HTTPStatus.CREATED, {"status": "created", "ticket": ticket.to_dict()}
+
+        if verb == "GET" and clean_path == "/api/review/tickets":
+            status = params.get("status", [None])[0]
+            channel = params.get("channel", [None])[0]
+            try:
+                limit = int(params.get("limit", ["50"])[0])
+            except ValueError:
+                return _error_response(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", "Parameter 'limit' must be an integer.")
+            tickets = ctx.orchestrator.list_review_tickets(status=status, channel=channel, limit=limit)
+            return HTTPStatus.OK, {"returned": len(tickets), "tickets": [t.to_dict() for t in tickets]}
+
+        if (
+            verb == "POST"
+            and len(path_parts) == 5
+            and path_parts[0:3] == ["api", "review", "tickets"]
+            and path_parts[4] == "decision"
+        ):
+            ticket_id = path_parts[3]
+            if "decision" not in payload:
+                return _error_response(
+                    HTTPStatus.BAD_REQUEST, "MISSING_FIELD",
+                    "Field 'decision' is required (APPROVE_RELEASE or REJECT).",
+                )
+            aliases = payload.get("confirmed_aliases", [])
+            if not isinstance(aliases, list):
+                return _error_response(
+                    HTTPStatus.BAD_REQUEST, "REVIEW_DECISION_INVALID",
+                    "Field 'confirmed_aliases' must be a list of strings.",
+                )
+            result = ctx.orchestrator.submit_review_decision(
+                ticket_id,
+                str(payload["decision"]),
+                reviewer=str(payload.get("reviewer", "reviewer-api")),
+                requested_scope=payload.get("requested_scope"),
+                confirm_generic_group=bool(payload.get("confirm_generic_group", False)),
+                confirmed_canonical=str(payload.get("confirmed_canonical", "")),
+                confirmed_aliases=[str(a) for a in aliases],
+                risk_class=str(payload.get("risk_class", "")),
+                note=str(payload.get("note", "")),
+                at=payload.get("at") or payload.get("decided_at"),
+            )
+            return HTTPStatus.OK, result.to_dict()
+
+        if verb == "GET" and clean_path == "/api/review/credentials":
+            channel = params.get("channel", [None])[0]
+            status = params.get("status", [None])[0]
+            credentials = ctx.orchestrator.list_release_credentials(channel=channel, status=status)
+            return HTTPStatus.OK, {
+                "returned": len(credentials),
+                "credentials": [c.to_dict() for c in credentials],
+            }
+
+        if (
+            verb == "GET"
+            and len(path_parts) == 4
+            and path_parts[:3] == ["api", "review", "credentials"]
+        ):
+            credential = ctx.orchestrator.review_release.get_credential(path_parts[3])
+            return HTTPStatus.OK, {"credential": credential.to_dict()}
+
+        if verb == "POST" and clean_path == "/api/review/verify":
+            if "term" not in payload:
+                return _error_response(HTTPStatus.BAD_REQUEST, "MISSING_FIELD", "Field 'term' is required.")
+            check = ctx.orchestrator.review_verify(
+                term=str(payload["term"]),
+                channel=str(payload.get("channel", ctx.policy.get("default_channel", "app_search"))),
+                evaluated_at=payload.get("at") or payload.get("evaluated_at"),
+            )
+            return HTTPStatus.OK, check.to_dict()
+
+        if verb == "GET" and clean_path == "/api/review/audit":
+            try:
+                limit = int(params.get("limit", ["100"])[0])
+            except ValueError:
+                return _error_response(HTTPStatus.BAD_REQUEST, "INVALID_PARAM", "Parameter 'limit' must be an integer.")
+            events = ctx.orchestrator.list_review_audit_events(limit=limit)
+            chain_ok, total = ctx.orchestrator.verify_review_audit_chain()
+            return HTTPStatus.OK, {
+                "chain_verified": chain_ok,
+                "total_chain_records": total,
+                "returned": len(events),
+                "events": [e.to_dict() for e in events],
+            }
+
+        if verb == "POST" and clean_path == "/api/review/policy-change":
+            sweep = ctx.orchestrator.review_release.notify_policy_change(
+                channel=str(payload.get("channel", ctx.policy.get("default_channel", "app_search"))),
+                version_id=str(payload.get("version_id", "")),
+                fingerprint=str(payload.get("fingerprint", "")),
+                rules=payload.get("rules") if isinstance(payload.get("rules"), list) else (),
+                reason_code=str(payload.get("reason_code", "POLICY_RULES_CHANGED")),
+                operator=str(payload.get("operator", "policy-engine")),
+                at=payload.get("at"),
+            )
+            return HTTPStatus.OK, {"status": "swept", "sweep": sweep.to_dict()}
+
         return _error_response(HTTPStatus.NOT_FOUND, "ROUTE_NOT_FOUND", f"No route matches {verb} {clean_path}.")
     except LexiconOverlapError as exc:
         return _error_response(HTTPStatus.CONFLICT, exc.code, str(exc), exc.details)
     except LexiconVersionNotFoundError as exc:
         return _error_response(HTTPStatus.NOT_FOUND, exc.code, str(exc), exc.details)
+    except ReviewTicketNotFoundError as exc:
+        return _error_response(HTTPStatus.NOT_FOUND, exc.code, str(exc), exc.details)
+    except ReviewCredentialNotFoundError as exc:
+        return _error_response(HTTPStatus.NOT_FOUND, exc.code, str(exc), exc.details)
+    except ReviewDecisionError as exc:
+        return _error_response(HTTPStatus.BAD_REQUEST, exc.code, str(exc), exc.details)
     except QueryValidationError as exc:
         return _error_response(HTTPStatus.BAD_REQUEST, exc.code, str(exc), exc.details)
     except RouterError as exc:

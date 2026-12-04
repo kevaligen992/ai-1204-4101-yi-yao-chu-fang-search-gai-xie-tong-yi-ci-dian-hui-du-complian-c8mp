@@ -17,19 +17,22 @@
 | M5 | `rx_compliance_gate` | 按监管优先级仲裁的管制/处方禁售拦截与温度缩放校准 OOD 未知词拒识 | `src/rx_synonym_router/rx_compliance_gate/contracts.py` `src/rx_synonym_router/rx_compliance_gate/embargo_evaluator.py` `src/rx_synonym_router/rx_compliance_gate/service.py` | `tests/test_rx_compliance_gate.py` |
 | M6 | `query_tree_builder` | 带长度上限与 n-gram 重复抑制的束搜索改写器及布尔/加权查询 AST 编译 | `src/rx_synonym_router/query_tree_builder/contracts.py` `src/rx_synonym_router/query_tree_builder/beam_rewriter.py` `src/rx_synonym_router/query_tree_builder/service.py` | `tests/test_query_tree_builder.py` |
 | M7 | `rewrite_audit_log` | SQLite WAL 哈希链改写回执账本、跨模块版本血缘追踪与回滚影响对账 | `src/rx_synonym_router/rewrite_audit_log/contracts.py` `src/rx_synonym_router/rewrite_audit_log/lineage_ledger.py` `src/rx_synonym_router/rewrite_audit_log/service.py` | `tests/test_rewrite_audit_log.py` |
+| M8 | `review_release` | 人工复核单闭环、系统裁定放行覆盖层（原词/已核实别名集/钉住通用名组）与依据链、可复用 SHA-256 放行凭据、管制收紧实时守卫与发布/回滚墓碑失效、M8 链式审计回执与幂等签发 | `src/rx_synonym_router/review_release/contracts.py` `src/rx_synonym_router/review_release/scope_adjudicator.py` `src/rx_synonym_router/review_release/control_guard.py` `src/rx_synonym_router/review_release/credential_ledger.py` `src/rx_synonym_router/review_release/service.py` | `tests/test_review_release.py` |
 
 ## 模块依赖有向无环图（DAG）
 
 ```text
 M1 (pharma_tokenizer) ──► M2 (dosage_extractor) ──┐
-                                                  ├──► M5 (rx_compliance_gate) ──► M6 (query_tree_builder) ──┐
-M3 (lexicon_release)  ──► M4 (generic_expander) ──┤                                                          ├──► M7 (rewrite_audit_log)
-      │                                           └──────────────────────────────────────────────────────────┘
-      └──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                  ├──► M5 (rx_compliance_gate) ──► M8 (review_release) ──► M6 (query_tree_builder) ──┐
+M3 (lexicon_release)  ──► M4 (generic_expander) ──┤            ▲                    │  (OOD 复核闭环/凭据回灌)                    ├──► M7 (rewrite_audit_log)
+      │                                           └────────────┤                    └──────────────────────────────────────────────┘
+      │                          发布/回滚传播失效 ◄──────────┘
+      └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 - 跨模块调用仅经由公开 `contracts.py` / `service.py` 门面衔接，严禁跨包访问私有算法文件。
-- 词典发布或回滚状态通过 SQLite WAL 持久化，真实传播至 `generic_expander`（缓存失效）、`rx_compliance_gate`（合规规则切换）与 `rewrite_audit_log`（版本血缘与回滚对账）。
+- 词典发布或回滚状态通过 SQLite WAL 持久化，真实传播至 `generic_expander`（缓存失效）、`rx_compliance_gate`（合规规则切换）、`rewrite_audit_log`（版本血缘与回滚对账）与 `review_release`（凭据墓碑失效与 M8 审计）。
+- M8 仅在 M5 裁定 `DEFER_OOD_REVIEW` 时介入；M5 的 BLOCK/Rx 结论不经过凭据，凭据实时守卫还会用当前规则对覆盖集（含确认通用名）做 fail-closed 姿态仲裁。
 
 ## 深度登记表（TRAP 矩阵）
 
@@ -42,3 +45,5 @@ M3 (lexicon_release)  ──► M4 (generic_expander) ──┤                 
 | TRAP-45 | Unicode NFKC 偏移保真 | 含全角数字、合字单位（`㎎`→`mg` 1 变 2）、组合重音（`e\u0301`→`e` 2 变 1）、零宽字符与 Emoji 的脏查询在 NFKC 归一化后仍需精确回指原串索引；逐簇维护 `CharOffsetSpan` 映射表以保证高亮切片无偏移漂移 | `src/rx_synonym_router/pharma_tokenizer/offset_normalizer.py:61` | `tests/test_pharma_tokenizer.py::TestPharmaTokenizer::test_nfkc_ligature_and_fullwidth_offset_alignment_trap45` `tests/test_pharma_tokenizer.py::TestPharmaTokenizer::test_combining_diacritic_folding_offset_alignment_trap45` |
 | TRAP-49 | 束搜索长度与重复抑制 | 面对恶意或重复同义词堆叠查询（如连续重复「布洛芬 芬必得 美林 缓释」），展开前先按等价类去重，并在束搜索中执行 unigram/n-gram 重复拦截、单支路长度上限与全局展开词数预算截断，防止查询树退化膨胀 | `src/rx_synonym_router/query_tree_builder/beam_rewriter.py:100` | `tests/test_query_tree_builder.py::TestQueryTreeBuilder::test_repeat_flood_pruned_without_duplicate_clauses_trap49` `tests/test_query_tree_builder.py::TestQueryTreeBuilder::test_hard_length_and_term_budget_caps_enforced_trap49` |
 | TRAP-54 | 版本指纹缓存失效 | 通用名展开缓存以 `(channel, lexicon_fingerprint, terms)` 强隔离；当灰度发布新版本或渠道回滚产生新指纹时，自动驱逐旧指纹缓存项并记录失效次数，杜绝回滚后继续返回已下线别名 | `src/rx_synonym_router/generic_expander/canonical_union.py:193` | `tests/test_generic_expander.py::TestGenericExpander::test_fingerprint_cache_hit_and_invalidation_on_version_switch_trap54` `tests/test_generic_expander.py::TestGenericExpander::test_rollback_invalidates_canary_alias_cache_trap54` |
+| TRAP-61 | 复核放行覆盖层越权 | 人工复核结论不得被原样放大为整组放行：系统按证据级联裁定 `TERM_EXACT → ALIAS_SET → GENERIC_GROUP`；组层仅在通用名身份显式 attest、风险等级属 OTC 允许集、当前规则姿态不高于 OTC 且成员摘要钉死时授予，依据码与中文理由随凭据与审计持久化；同组未核实/新增别名因不在钉住集合或摘要漂移而拒绝沿用；管制/处方身份在任何层都不签发 | `src/rx_synonym_router/review_release/scope_adjudicator.py:120` | `tests/test_review_release.py::TestScopeAdjudicationAndCredentialCoverage::test_generic_group_attested_cluster_is_pinned_with_basis_and_reusable_by_variants` `tests/test_review_release.py::TestScopeAdjudicationAndCredentialCoverage::test_group_request_without_identity_evidence_downgrades_to_exact` `tests/test_review_release.py::TestScopeAdjudicationAndCredentialCoverage::test_controlled_identity_is_never_issued_even_at_exact_layer` |
+| TRAP-62 | 凭据失效、回滚复活与重复签发 | 凭据绑定词典指纹与管制规则摘要；发布/回滚/实时收紧经清扫或守卫把凭据持久化为 `INVALIDATED` 墓碑（存储层禁止终态回 ACTIVE），回滚到旧版本不会复活失效结论；`release_credentials.ticket_id` UNIQUE 加服务端已决回放保证同一复核单重复提交只生成一张凭据与一次签发事件；M8 独立 SHA-256 链可验篡改 | `src/rx_synonym_router/review_release/service.py:330` `src/rx_synonym_router/review_release/credential_ledger.py:236` | `tests/test_review_release.py::TestIdempotencyAndLifecycle::test_duplicate_submission_of_same_ticket_mints_exactly_one_credential` `tests/test_review_release.py::TestIdempotencyAndLifecycle::test_policy_change_sweep_invalidates_and_rollback_never_revives` `tests/test_review_release.py::TestOrchestratorIntegrationAndHardInvariants::test_full_loop_release_reuse_tightening_and_rollback_no_resurrect` |
